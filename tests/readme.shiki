@@ -1,0 +1,12 @@
+import jiku as j
+
+@test fn spectrum() {
+  let f = j.numbers("周波数", [100.0, 10.0], "Hz").unwrap()
+  let g = j.numbers("周波数", [10.0, 1.0], "Hz").unwrap()
+  let a = j.array([f], [2.0, 4.0], "V").unwrap()
+  let b = j.array([g], [3.0, 5.0], "V").unwrap()
+  assert j.add(a, b).is_err()
+  let sum = j.add_with(a, b, j.Outer).unwrap()
+  assert sum.valid == [false, true, false]
+  assert j.values(sum)[1] == 7.0
+}

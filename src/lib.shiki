@@ -1,0 +1,510 @@
+import std.numpy as np
+import std.netcdf as nc
+import std.zarr as z
+import std.serde as json
+
+pub enum Label { Num(F64), Text(String) }
+pub enum Join { Exact, Inner, Outer }
+
+pub struct Axis {
+  pub name: String,
+  pub labels: Array[Label],
+  pub unit: String,
+  pub positional: Bool,
+  numeric: Bool,
+  index: Map[String, Int],
+}
+
+pub struct DataArray {
+  pub axes: Array[Axis],
+  pub data: np.NDArray,
+  pub valid: Array[Bool],
+  pub unit: String,
+  checked: Bool,
+}
+
+fn key(x: Label) -> String {
+  match x {
+    Num(v) => if v == 0.0 { "0" } else { v.to_string() },
+    Text(s) => s,
+  }
+}
+
+fn is_number(x: Label) -> Bool { match x { Num(_) => true, Text(_) => false } }
+
+fn make_axis(name: String, labels: Array[Label], unit: String, numeric: Bool, positional: Bool) -> Result[Axis, String] {
+  if name.is_empty() || labels.len() > 1048576 {
+    return Err("invalid axis: " + name)
+  }
+  let mut index: Map[String, Int] = Map.new()
+  for i in 0..<labels.len() {
+    let x = labels[i]
+    if is_number(x) != numeric {
+      return Err(name + ": mixed coordinates")
+    }
+    let finite = match x { Num(v) => v.is_finite(), Text(_) => true }
+    if !finite {
+      return Err(name + ": non-finite coordinate")
+    }
+    let k = key(x)
+    if index.get(k).is_some() {
+      return Err(name + ": duplicate " + k)
+    }
+    index = index.insert(k, i)
+  }
+  Ok(Axis { name: name, labels: labels, unit: unit, index: index, numeric: numeric, positional: positional })
+}
+
+pub fn numbers(name: String, xs: Array[F64], unit: String) -> Result[Axis, String] {
+  make_axis(name, xs.iter().map(fn(v: F64) { Num(v) }).collect(), unit, true, false)
+}
+
+pub fn strings(name: String, xs: Array[String]) -> Result[Axis, String] {
+  make_axis(name, xs.iter().map(fn(v: String) { Text(v) }).collect(), "", false, false)
+}
+
+pub fn positions(name: String, n: Int) -> Result[Axis, String] {
+  if n < 0 || n > 1048576 {
+    return Err(name + ": invalid length")
+  }
+  let mut labels: Array[Label] = []
+  for i in 0..<n { labels = labels.push(Num(i.to_f64())) }
+  make_axis(name, labels, "", true, true)
+}
+
+fn find(axes: Array[Axis], name: String) -> Int {
+  for i in 0..<axes.len() {
+    if axes[i].name == name {
+      return i
+    }
+  }
+  -1
+}
+
+fn size(axes: Array[Axis]) -> Result[Int, String] {
+  if axes.len() > 16 {
+    return Err("rank exceeds 16")
+  }
+  let mut n = 1
+  for i in 0..<axes.len() {
+    if find(axes, axes[i].name) != i {
+      return Err("duplicate axis: " + axes[i].name)
+    }
+    if axes[i].labels.is_empty() { n = 0 }
+  }
+  for a in axes {
+    n *= a.labels.len()
+    if n > 1048576 {
+      return Err("too many elements at " + a.name)
+    }
+  }
+  Ok(n)
+}
+
+pub fn masked(axes: Array[Axis], xs: Array[F64], valid: Array[Bool], unit: String) -> Result[DataArray, String] {
+  if size(axes)? != valid.len() {
+    return Err("mask shape mismatch")
+  }
+  let shape = axes.iter().map(fn(a: Axis) { a.labels.len() }).collect()
+  Ok(DataArray { axes: axes, data: np.array(xs, shape)?, valid: valid, unit: unit, checked: true })
+}
+
+pub fn array(axes: Array[Axis], xs: Array[F64], unit: String) -> Result[DataArray, String] {
+  masked(axes, xs, xs.iter().map(fn(v: F64) { true }).collect(), unit)
+}
+
+pub fn values(a: DataArray) -> Array[F64] { np.values(a.data) }
+
+fn compatible(a: Axis, b: Axis) -> Result[Unit, String] {
+  if a.unit != b.unit {
+    return Err(a.name + ": " + a.unit + " vs " + b.unit)
+  }
+  if a.numeric != b.numeric || a.positional != b.positional {
+    return Err(a.name + ": coordinate type mismatch")
+  }
+  Ok(())
+}
+
+fn merge(a: Axis, b: Axis, mode: Join) -> Result[Axis, String] {
+  compatible(a, b)?
+  if mode == Exact {
+    if a.labels != b.labels {
+      return Err(a.name + ": coordinates differ")
+    }
+    return Ok(a)
+  }
+  let mut labels: Array[Label] = []
+  for x in a.labels {
+    if mode == Outer || b.index.get(key(x)).is_some() { labels = labels.push(x) }
+  }
+  if mode == Outer {
+    for x in b.labels {
+      if a.index.get(key(x)).is_none() { labels = labels.push(x) }
+    }
+  }
+  make_axis(a.name, labels, a.unit, a.numeric, a.positional)
+}
+
+// Each output dimension contributes an offset in the source storage.
+// An absent dimension broadcasts. A missing label invalidates the whole point.
+fn project(a: DataArray, axes: Array[Axis], base: Int) -> Result[DataArray, String] {
+  let count = size(axes)?
+  let mut offsets: Array[Array[Int]] = []
+  for axis in axes {
+    let i = find(a.axes, axis.name)
+    let mut row: Array[Int] = []
+    if i >= 0 {
+      compatible(a.axes[i], axis)?
+      for x in axis.labels {
+        let j = a.axes[i].index.get(key(x)).unwrap_or(-1)
+        row = row.push(if j < 0 { -1 } else { j * a.data.strides[i] })
+      }
+    }
+    offsets = offsets.push(row)
+  }
+  let src = values(a)
+  let mut out: Array[F64] = []
+  let mut valid: Array[Bool] = []
+  for p in 0..<count {
+    let mut k = p
+    let mut pos = base
+    for d in 0..<axes.len() {
+      let i = axes.len() - 1 - d
+      let n = axes[i].labels.len()
+      if !offsets[i].is_empty() {
+        let step = offsets[i][k % n]
+        if step < 0 {
+          pos = -1
+          break
+        }
+        pos += step
+      }
+      k = k / n
+    }
+    valid = valid.push(pos >= 0 && a.valid[pos])
+    out = out.push(if pos < 0 { 0.0 } else { src[pos] })
+  }
+  masked(axes, out, valid, a.unit)
+}
+
+pub fn transpose(a: DataArray, names: Array[String]) -> Result[DataArray, String] {
+  if names.len() != a.axes.len() {
+    return Err("rank mismatch")
+  }
+  let mut axes: Array[Axis] = []
+  for name in names {
+    let i = find(a.axes, name)
+    if i < 0 {
+      return Err("unknown axis: " + name)
+    }
+    axes = axes.push(a.axes[i])
+  }
+  project(a, axes, 0)
+}
+
+pub fn reindex(a: DataArray, axis: Axis) -> Result[DataArray, String] {
+  let mut axes = a.axes
+  let i = find(axes, axis.name)
+  if i < 0 {
+    return Err("unknown axis: " + axis.name)
+  }
+  axes[i] = axis
+  project(a, axes, 0)
+}
+
+fn without(a: DataArray, name: String) -> Array[Axis] {
+  a.axes.iter().filter(fn(x: Axis) { x.name != name }).collect()
+}
+
+pub fn isel(a: DataArray, name: String, j: Int) -> Result[DataArray, String] { isel_with(a, name, j, false) }
+
+pub fn isel_with(a: DataArray, name: String, j: Int, keep_dim: Bool) -> Result[DataArray, String] {
+  let i = find(a.axes, name)
+  if i < 0 {
+    return Err("unknown axis: " + name)
+  }
+  let axis = a.axes[i]
+  if j < 0 || j >= axis.labels.len() {
+    return Err(name + ": out of range")
+  }
+  if keep_dim {
+    return reindex(a, make_axis(name, [axis.labels[j]], axis.unit, axis.numeric, axis.positional)?)
+  }
+  project(a, without(a, name), j * a.data.strides[i])
+}
+
+pub fn sel(a: DataArray, name: String, label: Label) -> Result[DataArray, String] { sel_with(a, name, label, false) }
+
+pub fn sel_with(a: DataArray, name: String, label: Label, keep_dim: Bool) -> Result[DataArray, String] {
+  let i = find(a.axes, name)
+  if i < 0 {
+    return Err("unknown axis: " + name)
+  }
+  if a.axes[i].numeric != is_number(label) {
+    return Err(name + ": wrong coordinate type")
+  }
+  let j = a.axes[i].index.get(key(label)).ok_or(name + ": missing " + key(label))?
+  isel_with(a, name, j, keep_dim)
+}
+
+pub fn align(a: DataArray, b: DataArray) -> Result[(DataArray, DataArray), String] { align_with(a, b, Exact) }
+
+pub fn align_with(a: DataArray, b: DataArray, mode: Join) -> Result[(DataArray, DataArray), String] {
+  let mut axes = a.axes
+  for axis in b.axes {
+    let i = find(axes, axis.name)
+    if i < 0 { axes = axes.push(axis) } else { axes[i] = merge(axes[i], axis, mode)? }
+  }
+  Ok((project(a, axes, 0)?, project(b, axes, 0)?))
+}
+
+fn combine(a: DataArray, b: DataArray, mode: Join, sign: F64) -> Result[DataArray, String] {
+  if a.unit != b.unit {
+    return Err("value units: " + a.unit + " vs " + b.unit)
+  }
+  let (l, r) = align_with(a, b, mode)?
+  let mut xs = values(l)
+  let ys = values(r)
+  let mut valid = l.valid
+  for i in 0..<xs.len() {
+    valid[i] = valid[i] && r.valid[i]
+    xs[i] = xs[i] + sign * ys[i]
+  }
+  masked(l.axes, xs, valid, a.unit)
+}
+
+pub fn add(a: DataArray, b: DataArray) -> Result[DataArray, String] { add_with(a, b, Exact) }
+
+pub fn add_with(a: DataArray, b: DataArray, mode: Join) -> Result[DataArray, String] { combine(a, b, mode, 1.0) }
+pub fn subtract(a: DataArray, b: DataArray) -> Result[DataArray, String] { subtract_with(a, b, Exact) }
+
+pub fn subtract_with(a: DataArray, b: DataArray, mode: Join) -> Result[DataArray, String] { combine(a, b, mode, -1.0) }
+
+pub fn mean(a: DataArray, name: String) -> Result[DataArray, String] {
+  let i = find(a.axes, name)
+  if i < 0 {
+    return Err("unknown axis: " + name)
+  }
+  let axes = without(a, name)
+  let count = size(axes)?
+  let step = a.data.strides[i]
+  let n = a.data.shape[i]
+  let xs = values(a)
+  let mut out: Array[F64] = []
+  let mut valid: Array[Bool] = []
+  for k in 0..<count {
+    let mut total = 0.0
+    let mut seen = 0
+    for j in 0..<n {
+      let p = (k / step * n + j) * step + k % step
+      if a.valid[p] { total += xs[p]
+        seen += 1
+      }
+    }
+    valid = valid.push(seen > 0)
+    out = out.push(if seen == 0 { 0.0 } else { total / seen.to_f64() })
+  }
+  masked(axes, out, valid, a.unit)
+}
+
+pub fn dataset(vars: Array[(String, DataArray)]) -> Result[Map[String, DataArray], String] {
+  let mut out: Map[String, DataArray] = Map.new()
+  let mut axes: Map[String, Axis] = Map.new()
+  for (name, a) in vars {
+    if name.is_empty() || out.get(name).is_some() {
+      return Err("invalid variable: " + name)
+    }
+    for axis in a.axes {
+      let shared = merge(axes.get(axis.name).unwrap_or(axis), axis, Exact)?
+      axes = axes.insert(axis.name, shared)
+    }
+    out = out.insert(name, a)
+  }
+  Ok(out)
+}
+
+pub fn from_netcdf(ds: nc.Dataset, name: String) -> Result[DataArray, String] {
+  let v = ds.variable(name)?
+  let mut axes: Array[Axis] = []
+  for dim in v.dimensions {
+    let n = ds.dimension(dim)?.length
+    match ds.variable(dim) {
+      Ok(coord) => {
+        if coord.dimensions != [dim] || coord.values.len() != n {
+          return Err(dim + ": invalid coordinate variable")
+        }
+        axes = axes.push(numbers(dim, coord.unpacked(), coord.units().unwrap_or(""))?)
+      },
+      Err(_) => { axes = axes.push(positions(dim, n)?) },
+    }
+  }
+  let mut missing: Array[F64] = []
+  for attr in v.attributes {
+    if attr.name == "_FillValue" || attr.name == "missing_value" {
+      for x in attr.numbers { missing = missing.push(x) }
+    }
+  }
+  let mut valid: Array[Bool] = []
+  for x in v.values {
+    let mut ok = true
+    for m in missing { if x == m || (x != x && m != m) { ok = false } }
+    valid = valid.push(ok)
+  }
+  masked(axes, v.unpacked(), valid, v.units().unwrap_or(""))
+}
+
+pub fn to_netcdf(a: DataArray, name: String, fill: F64) -> Result[nc.Dataset, String] {
+  if !fill.is_finite() {
+    return Err("choose a finite fill value")
+  }
+  let mut ds = nc.dataset()
+  let mut names: Array[String] = []
+  for axis in a.axes {
+    if !axis.numeric || axis.name == name || axis.labels.is_empty() {
+      return Err("unsupported NetCDF axis: " + axis.name)
+    }
+    ds = ds.with_dimension(axis.name, axis.labels.len())
+    names = names.push(axis.name)
+    if axis.positional && axis.labels != positions(axis.name, axis.labels.len())?.labels {
+      return Err(axis.name + ": cannot serialize reordered positional coordinates")
+    }
+    if !axis.positional {
+      let mut xs: Array[F64] = []
+      for x in axis.labels {
+        match x { Num(v) => { xs = xs.push(v) }, Text(_) => {
+          return Err("numeric axis required")
+        }
+        }
+      }
+      ds = ds.with_variable(nc.variable(axis.name, nc.NcDouble, [axis.name], xs).with_units(axis.unit))
+    }
+  }
+  let mut data = values(a)
+  for i in 0..<data.len() {
+    if !a.valid[i] { data[i] = fill }
+    else if data[i] == fill {
+      return Err("choose a distinct finite fill value")
+    }
+  }
+  let v = nc.variable(name, nc.NcDouble, names, data).with_units(a.unit)
+  Ok(ds.with_variable(v.with_attribute(nc.number_attribute("_FillValue", nc.NcDouble, [fill]))))
+}
+
+// Zarr v3 dimension_names alone carry no physical coordinates.
+pub fn to_zarr(a: DataArray, chunks: Array[Int]) -> Result[z.ZArray, String] {
+  let mut meta = z.array_v3(a.data.shape, chunks, "float64", z.NoCodec)?.with_units(a.unit)
+  let mut names: Array[String] = []
+  for axis in a.axes {
+    names = names.push(axis.name)
+    if axis.positional && axis.labels != positions(axis.name, axis.labels.len())?.labels {
+      return Err(axis.name + ": cannot serialize reordered positional coordinates")
+    }
+    if !axis.positional {
+      let mut labels: Array[json.Value] = []
+      for x in axis.labels {
+        labels = labels.push(match x { Num(v) => json.Float(v), Text(s) => json.Text(s) })
+      }
+      meta = meta.with_attribute("jiku.axis." + axis.name, json.List([json.Bool(axis.numeric), json.Text(axis.unit), json.List(labels)]))
+    }
+  }
+  let mask = a.valid.iter().map(fn(v: Bool) { json.Bool(v) }).collect()
+  meta = meta.with_dimension_names(names).with_attribute("jiku.valid", json.List(mask))
+  Ok(z.ZArray { meta, values: values(a) })
+}
+
+pub fn from_zarr(a: z.ZArray) -> Result[DataArray, String] {
+  let m = a.meta
+  if m.dimension_names.len() != m.shape.len() {
+    return Err("dimension names required")
+  }
+  let mut axes: Array[Axis] = []
+  for i in 0..<m.shape.len() {
+    let name = m.dimension_names[i]
+    match m.attribute("jiku.axis." + name) {
+      None => { axes = axes.push(positions(name, m.shape[i])?) },
+      Some(raw) => {
+        let parts = raw.as_array().ok_or(name)?
+        if parts.len() != 3 {
+          return Err(name)
+        }
+        let numeric = parts[0].as_bool().ok_or(name)?
+        let unit = parts[1].as_string().ok_or(name)?
+        let mut labels: Array[Label] = []
+        for x in parts[2].as_array().ok_or(name)? {
+          labels = labels.push(if numeric { Num(x.as_f64().ok_or(name)?) } else { Text(x.as_string().ok_or(name)?) })
+        }
+        if labels.len() != m.shape[i] {
+          return Err(name + ": shape mismatch")
+        }
+        axes = axes.push(make_axis(name, labels, unit, numeric, false)?)
+      },
+    }
+  }
+  let mut valid: Array[Bool] = []
+  match m.attribute("jiku.valid") {
+    None => {
+      for x in a.values { valid = valid.push(true) }
+    },
+    Some(raw) => {
+      for x in raw.as_array().ok_or("invalid mask")? { valid = valid.push(x.as_bool().ok_or("invalid mask")?) }
+    },
+  }
+  masked(axes, a.values, valid, m.units().unwrap_or(""))
+}
+
+// Interpolate in physical coordinates only. Exact hits need one valid sample,
+// interior points need both neighbors, and extrapolation stays missing.
+pub fn interp(a: DataArray, name: String, labels: Array[F64]) -> Result[DataArray, String] {
+  let i = find(a.axes, name)
+  if i < 0 {
+    return Err("unknown axis: " + name)
+  }
+  let old = a.axes[i]
+  if !old.numeric || old.positional {
+    return Err(name + ": numeric coordinates required")
+  }
+  let mut coords: Array[F64] = []
+  for label in old.labels {
+    match label {
+      Num(x) => {
+        if !coords.is_empty() && x <= coords[coords.len() - 1] {
+          return Err(name + ": coordinates must increase")
+        }
+        coords = coords.push(x)
+      },
+      Text(_) => {
+        return Err(name)
+      },
+    }
+  }
+  let b = reindex(a, numbers(name, labels, old.unit)?)?
+  if b.data.size == 0 || coords.len() < 2 {
+    return Ok(b)
+  }
+  let xs = values(a)
+  let mut ys = values(b)
+  let mut valid = b.valid
+  let stride = b.data.strides[i]
+  for j in 0..<labels.len() {
+    let x = labels[j]
+    if x <= coords[0] || x >= coords[coords.len() - 1] || old.index.get(key(Num(x))).is_some() { continue }
+    let mut lo = 0
+    let mut hi = coords.len() - 1
+    while hi - lo > 1 {
+      let mid = (hi + lo) / 2
+      if coords[mid] < x { lo = mid } else { hi = mid }
+    }
+    let t = (x - coords[lo]) / (coords[hi] - coords[lo])
+    for block in 0..<(b.data.size / (stride * labels.len())) {
+      for k in 0..<stride {
+        let left = (block * coords.len() + lo) * stride + k
+        let dest = (block * labels.len() + j) * stride + k
+        if a.valid[left] && a.valid[left + stride] {
+          ys[dest] = (1.0 - t) * xs[left] + t * xs[left + stride]
+          valid[dest] = true
+        }
+      }
+    }
+  }
+  masked(b.axes, ys, valid, a.unit)
+}

@@ -1,0 +1,148 @@
+import jiku as j
+
+fn data() -> j.DataArray {
+  let x = j.strings("channel", ["A", "B"]).unwrap()
+  let y = j.numbers("time", [0.0, 1.0, 2.0], "s").unwrap()
+  j.masked([x, y], [1.0, 2.0, 3.0, 4.0, 0.0, 8.0], [true, true, true, true, false, true], "V").unwrap()
+}
+
+@test fn axes() {
+  let a = data()
+  let b = j.slice(a, "time", 1.0, 2.0).unwrap()
+  assert b.data.shape == [2, 2]
+  assert j.values(j.nearest(a, "time", 1.8).unwrap()) == [3.0, 8.0]
+  assert j.values(j.select(a, "channel", [j.Text("B")]).unwrap()) == [4.0, 0.0, 8.0]
+  assert j.select(a, "time", [j.Num(9.0)]).is_err()
+  let d = j.concat([j.take(a, "time", [0]).unwrap(), b], "time").unwrap()
+  assert j.values(d) == j.values(a) && d.valid == a.valid
+  assert j.concat([a, a], "time").is_err()
+  let parts = j.unstack(a, "channel").unwrap()
+  assert j.values(j.stack(parts, a.axes[0]).unwrap()) == j.values(a)
+  assert j.rename(a, "time", "channel").is_err()
+  let c = j.expand_dims(a, j.positions("run", 1).unwrap()).unwrap()
+  assert j.squeeze(c).unwrap().data.shape == [2, 3]
+  assert j.swap_dims(a, "time", "channel").unwrap().data.shape == [3, 2]
+}
+
+@test fn reductions() {
+  let a = data()
+  assert j.values(j.sum(a, "time").unwrap()) == [6.0, 12.0]
+  assert j.values(j.median(a, "time").unwrap()) == [2.0, 6.0]
+  assert j.values(j.variance(a, "time").unwrap())[1] == 4.0
+  assert j.values(j.stddev(a, "time").unwrap())[1] == 2.0
+  assert j.values(j.min(a, "channel").unwrap()) == [1.0, 2.0, 3.0]
+  assert j.values(j.max(a, "channel").unwrap()) == [4.0, 2.0, 8.0]
+  let r = j.rolling(a, "time", 2, 2, j.Sum).unwrap()
+  assert r.valid == [false, true, true, false, false, false]
+  assert j.values(r)[2] == 5.0
+  assert j.values(j.groupby(a, "time", ["x", "y", "x"], j.Sum).unwrap()) == [4.0, 2.0, 12.0, 0.0]
+  let empty = j.where_true(a, fn(x: F64) { false }).unwrap()
+  assert j.sum(empty, "time").unwrap().valid == [false, false]
+  assert j.dropna(a, "time", false).unwrap().data.shape == [2, 2]
+  assert j.dropna(a, "time", true).unwrap().data.shape == [2, 3]
+  assert j.values(j.fillna(a, -1.0).unwrap())[4] == -1.0
+}
+
+@test fn scientific() {
+  let a = data()
+  let b = j.interpolate_na(a, "time").unwrap()
+  assert j.values(b)[4] == 6.0
+  assert j.values(j.integrate(b, "time").unwrap()) == [4.0, 12.0]
+  assert j.values(j.differentiate(b, "time").unwrap()) == [1.0, 1.0, 1.0, 2.0, 2.0, 2.0]
+  assert j.values(j.dot(b, b, "time").unwrap()) == [14.0, 116.0]
+  assert j.values(j.div(b, b).unwrap()) == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  assert j.values(j.pow(b, 2).unwrap())[5] == 64.0
+  assert j.values(j.convert(a, "mV").unwrap())[0] == 1000.0
+  let time = j.numbers("t", [0.0, 0.25, 0.5, 0.75], "s").unwrap()
+  let signal = j.array([time], [1.0, -1.0, 1.0, -1.0], "V").unwrap()
+  let spectrum = j.spectrum(signal, "frequency").unwrap()
+  assert spectrum.axes[0].labels == [j.Num(0.0), j.Num(1.0), j.Num(2.0)]
+  assert j.values(spectrum)[2] == 4.0
+}
+
+@test fn time_and_datasets() {
+  let t = j.timestamps("time", ["2026-01-01T00:00:00Z", "2026-01-01T00:00:30Z", "2026-01-01T00:01:00Z"]).unwrap()
+  let a = j.array([t], [1.0, 3.0, 5.0], "V").unwrap()
+  assert j.values(j.resample(a, "time", 60000.0, 0.0, j.Average).unwrap()) == [2.0, 5.0]
+  let x = j.take(a, "time", [0, 1]).unwrap()
+  let y = j.take(a, "time", [1, 2]).unwrap()
+  let ds = j.merge([("x", x), ("y", y)], j.Outer).unwrap()
+  assert ds.get("x").unwrap().valid == [true, true, false]
+  assert ds.get("y").unwrap().valid == [false, true, true]
+  assert j.values(j.combine_first(x, y).unwrap()) == j.values(a)
+}
+
+@test fn typed_and_lazy() {
+  let t = j.positions("time", 2).unwrap()
+  let attrs: Map[String, String] = Map.new()
+  let xs = j.labeled([t], [9007199254740993, 1], [true, false], "", attrs.insert("source", "detector")).unwrap()
+  assert j.at(xs, [("time", j.Num(0.0))]).unwrap() == Some(9007199254740993)
+  assert j.at(xs, [("time", j.Num(1.0))]).unwrap().is_none()
+  let flags = j.map_values(xs, fn(x: Int) { x > 1 }, "").unwrap()
+  assert flags.values == [true, false] && flags.attributes.get("source") == Some("detector")
+  let z = j.labeled([t], [Complex(3.0, 4.0), Complex(0.0, 1.0)], [true, true], "V", attrs).unwrap()
+  assert j.values(j.numeric(z, fn(v: Complex[F64]) { v.abs() }, "V").unwrap()) == [5.0, 1.0]
+  let stream = j.chunks(5, fn(i: Int) { j.array([], [i.to_f64()], "") }).unwrap()
+  let scaled = j.map_chunks(stream, fn(a: j.DataArray) { j.scale(a, 2.0) })
+  assert j.fold_chunks(scaled, 0.0, fn(total: F64, a: j.DataArray) -> Result[F64, String] { Ok(total + j.values(a)[0]) }).unwrap() == 20.0
+}
+
+@test fn matrix() {
+  let i = j.positions("i", 1).unwrap()
+  let k = j.positions("k", 2).unwrap()
+  let l = j.positions("l", 1).unwrap()
+  let a = j.array([i, k], [1.0, 2.0], "").unwrap()
+  let b = j.array([k, l], [3.0, 4.0], "A").unwrap()
+  let c = j.matmul(a, b).unwrap()
+  assert j.values(c) == [11.0] && c.unit == "A"
+  assert j.matmul(a, j.rename(b, "k", "other").unwrap()).is_err()
+}
+
+@test fn composed_units() {
+  let v = j.array([], [2.0], "V").unwrap()
+  let a = j.array([], [3.0], "A").unwrap()
+  let w = j.mul(v, a).unwrap()
+  assert j.values(j.convert(w, "W").unwrap()) == [6.0]
+  assert j.values(j.convert(j.div(w, a).unwrap(), "V").unwrap()) == [2.0]
+  assert j.values(j.convert(j.pow(v, 2).unwrap(), "V^2").unwrap()) == [4.0]
+  let c = j.array([], [1.0], "degC").unwrap()
+  assert j.div(c, c).is_err()
+  let axis = j.numbers("t", [0.0, 1.0, 3.0], "s").unwrap()
+  let x = j.array([axis], [0.0, 1.0, 9.0], "s").unwrap()
+  let d = j.differentiate(x, "t").unwrap()
+  assert d.unit == "" && j.values(d) == [1.0, 2.0, 4.0]
+  assert j.convert(j.integrate(x, "t").unwrap(), "s^2").is_ok()
+}
+
+@test fn time_precision() {
+  let t = j.timestamps("t", ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00.250Z", "2026-01-01T00:00:00.500Z", "2026-01-01T00:00:00.750Z"]).unwrap()
+  let a = j.array([t], [1.0, -1.0, 1.0, -1.0], "V").unwrap()
+  assert j.spectrum(a, "f").unwrap().axes[0].labels[2] == j.Num(2.0)
+  let b = j.numbers("t", [1770000000.0, 1770000000.001, 1770000000.002], "s").unwrap()
+  assert j.spectrum(j.array([b], [0.0, 1.0, 0.0], "A").unwrap(), "f").is_ok()
+  let single = j.take(a, "t", [1]).unwrap()
+  assert j.values(j.resample(single, "t", 1000.0, 0.0, j.Sum).unwrap()) == [-1.0]
+  let neg = j.array([j.numbers("t", [-0.1, 0.0, 0.1], "s").unwrap()], [2.0, 3.0, 4.0], "").unwrap()
+  assert j.values(j.resample(neg, "t", 0.2, 0.0, j.Sum).unwrap()) == [2.0, 7.0]
+}
+
+@test fn value_ops() {
+  let a = data()
+  assert j.values(j.clip(j.offset(a, 1.0).unwrap(), 3.0, 7.0).unwrap()) == [3.0, 3.0, 4.0, 5.0, 0.0, 7.0]
+  assert j.mask(a, j.isnull(a)).unwrap().valid == a.valid
+  assert j.values(j.subtract_with(a, a, j.Exact).unwrap())[2] == 0.0
+  assert j.values(j.interp(a, "time", [0.5]).unwrap())[0] == 1.5
+  assert j.values(j.dropna(a, "time", false).unwrap()) == [1.0, 3.0, 4.0, 8.0]
+  let t = j.positions("x", 2).unwrap()
+  let attrs: Map[String, String] = Map.new()
+  let xs = j.labeled([t], [1, 0], [true, false], "", attrs).unwrap()
+  assert j.map_valid(xs, fn(x: Int) { 2 / x }, -1, "").unwrap().values == [2, -1]
+  let huge = j.array([t], [1.0e308, 1.0e308], "").unwrap()
+  assert j.values(j.mean(huge, "x").unwrap()) == [1.0e308]
+  let c = j.chunks(1, fn(i: Int) { j.array([], [i.to_f64()], "") }).unwrap()
+  assert j.chunk(c, -1).is_err() && j.chunk(c, 1).is_err()
+  let k = j.positions("k", 2).unwrap()
+  let b = j.array([t, k], [1.0, 2.0, 3.0, 4.0], "V").unwrap()
+  let d = j.array([k, j.positions("z", 2).unwrap()], [1.0, 2.0, 3.0, 4.0], "A").unwrap()
+  assert j.values(j.matmul(b, d).unwrap()) == [7.0, 10.0, 15.0, 22.0]
+}

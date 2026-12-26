@@ -1,0 +1,10 @@
+import jiku as j
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let t = j.numbers("t", [0.0, 0.25, 0.5, 0.75], "s")?
+  let x = j.array([t], [1.0, -1.0, 1.0, -1.0], "V")?
+  let spectrum = j.spectrum(x, "f")?
+  assert j.values(spectrum)[2] == 4.0
+  println(j.values(spectrum))
+  Ok(())
+}

@@ -36,3 +36,27 @@ import jiku as j
 `to_netcdf / from_netcdf` は std.netcdf の Dataset と変換します。書出しは数値軸・位置軸の1変数で、実測値と衝突しない有限の欠損値を指定します。`to_zarr / from_zarr` は std.zarr の ZArray と変換します。Zarr v3 の dimension_names と独自属性 jiku.axis.*、jiku.valid を使います。物理座標がない場合は位置軸として読みます。順序を変えた位置軸の書出しには対応していません。
 
 [設計書](DESIGN.md) · [NetCDF と Zarr の往復を含むテスト](tests/core.shiki)
+
+## 0.2 の計算と選択
+
+| 用途 | 関数と規則 |
+|---|---|
+| 選択 | slice は数値範囲の両端を含みます。select は指定ラベル順、take は0始まりの位置順、nearest は同距離なら先頭を採用します |
+| 軸の変更 | rename、swap_dims、squeeze、expand_dims。expand_dims は先頭に指定した軸を追加し、その長さに値を複製します |
+| 結合 | concat は既存軸、stack は新しい先頭軸で結合します。unstack で軸を分割できます。concat する物理座標は重複できません |
+| 変数の統合 | merge は同名の軸だけを整列します。combine_first は外部結合し、有効な左の値を優先します |
+| 演算 | mul、div、pow、scale、offset、map、zip_with、clip、convert。map は単位を維持し、zip_with は出力単位を指定します |
+| 集約 | sum、min、max、mean、median、variance、stddev、aggregate、reduce。分散・標準偏差は母集団基準です。Count 以外は有効値がないと欠損です |
+| 欠損 | isnull、mask、where_true、fillna、dropna、interpolate_na。dropna の最後の引数が true なら全欠損だけ、false なら欠損を含む位置を除きます |
+| 時系列 | timestamps は ISO 時刻を Unix ミリ秒にします。resample は左閉右開の固定幅でデータがある区間だけ返します。rolling は末尾を現在位置とする窓で、最小有効数を指定します |
+| グループ | groupby は座標ごとの文字列ラベルで集計します。順序は初出順です |
+| 科学計算 | integrate は台形則、differentiate は内部で3点差分、端で片側差分を使います。spectrum は1次元の等間隔データから実 FFT の未正規化振幅を返します |
+| 線形代数 | dot は指定軸で積の有効値を合計します。matmul は内側の軸名と座標が一致し、欠損のない2次元配列用です |
+
+乗除算と微積分は単位を文字列として合成します。接頭辞の変換には convert を使ってください。自動的な単位の約分はありません。時間軸に対しては必要に応じて秒に揃えてから計算してください。
+
+## 型とメモリ
+
+- labeled は値の型と文字列属性を保存します。at で座標指定し、map_values で型を変換します。numeric に F64 への変換関数を渡すと DataArray の演算に進めます。整数や複素数を変換する際の精度と投影方法は利用者が選びます。
+- chunks(count, load) は呼び出すまでデータを読みません。map_chunks で変換を登録し、chunk で個別取得、fold_chunks で逐次集計します。上限は1チャンクごとに適用します。再取得時は再計算します。チャンク境界をまたぐ窓は呼び出し側で前の値を引き継いでください。
+- [操作別の例](tests/operations.shiki) と [周波数解析](examples/spectrum/src/main.shiki) を参照してください。周波数解析は Linux の Interpreter と Native で確認しました。

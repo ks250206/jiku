@@ -1,4 +1,5 @@
 import std.time
+import std.bytes
 import std.units as unitslib
 import std.fft as spectral
 import std.numpy as np
@@ -231,7 +232,7 @@ pub fn isel_with(a: DataArray, name: String, j: Int, keep_dim: Bool) -> Result[D
     return Err(name + ": out of range")
   }
   if keep_dim {
-    return reindex(a, make_axis(name, [axis.labels[j]], axis.unit, axis.numeric, axis.positional)?)
+    return select(a, name, [axis.labels[j]])
   }
   project(a, without(a, name), j * a.data.strides[i])
 }
@@ -284,30 +285,7 @@ pub fn subtract(a: DataArray, b: DataArray) -> Result[DataArray, String] { subtr
 pub fn subtract_with(a: DataArray, b: DataArray, mode: Join) -> Result[DataArray, String] { combine(a, b, mode, -1.0) }
 
 pub fn mean(a: DataArray, name: String) -> Result[DataArray, String] {
-  let i = find(a.axes, name)
-  if i < 0 {
-    return Err("unknown axis: " + name)
-  }
-  let axes = without(a, name)
-  let count = size(axes)?
-  let step = a.data.strides[i]
-  let n = a.data.shape[i]
-  let xs = values(a)
-  let mut out: Array[F64] = []
-  let mut valid: Array[Bool] = []
-  for k in 0..<count {
-    let mut total = 0.0
-    let mut seen = 0
-    for j in 0..<n {
-      let p = (k / step * n + j) * step + k % step
-      if a.valid[p] { total += xs[p]
-        seen += 1
-      }
-    }
-    valid = valid.push(seen > 0)
-    out = out.push(if seen == 0 { 0.0 } else { total / seen.to_f64() })
-  }
-  masked(axes, out, valid, a.unit)
+  aggregate(a, name, Average)
 }
 
 pub fn dataset(vars: Array[(String, DataArray)]) -> Result[Map[String, DataArray], String] {
@@ -328,12 +306,15 @@ pub fn dataset(vars: Array[(String, DataArray)]) -> Result[Map[String, DataArray
 
 pub fn from_netcdf(ds: nc.Dataset, name: String) -> Result[DataArray, String] {
   let v = ds.variable(name)?
+  if v.kind == nc.NcChar {
+    return Err(name + ": expected numeric variable")
+  }
   let mut axes: Array[Axis] = []
   for dim in v.dimensions {
     let n = ds.dimension(dim)?.length
     match ds.variable(dim) {
       Ok(coord) => {
-        if coord.dimensions != [dim] || coord.values.len() != n {
+        if coord.kind == nc.NcChar || coord.dimensions != [dim] || coord.values.len() != n {
           return Err(dim + ": invalid coordinate variable")
         }
         axes = axes.push(numbers(dim, coord.unpacked(), coord.units().unwrap_or(""))?)
@@ -357,6 +338,9 @@ pub fn from_netcdf(ds: nc.Dataset, name: String) -> Result[DataArray, String] {
 }
 
 pub fn to_netcdf(a: DataArray, name: String, fill: F64) -> Result[nc.Dataset, String] {
+  if name.trim().is_empty() {
+    return Err("empty variable name")
+  }
   if !fill.is_finite() {
     return Err("choose a finite fill value")
   }
@@ -410,8 +394,21 @@ pub fn to_zarr(a: DataArray, chunks: Array[Int]) -> Result[z.ZArray, String] {
       meta = meta.with_attribute("jiku.axis." + axis.name, json.List([json.Bool(axis.numeric), json.Text(axis.unit), json.List(labels)]))
     }
   }
-  let mask = a.valid.iter().map(fn(v: Bool) { json.Bool(v) }).collect()
-  meta = meta.with_dimension_names(names).with_attribute("jiku.valid", json.List(mask))
+  meta = meta.with_dimension_names(names)
+  if a.valid.contains(false) {
+    let mut packed: Array[Int] = []
+    let mut byte = 0
+    for i in 0..<a.valid.len() {
+      if a.valid[i] { byte = byte | (1 << (i % 8)) }
+      if i % 8 == 7 || i + 1 == a.valid.len() { packed = packed.push(byte)
+        byte = 0
+      }
+    }
+    meta = meta.with_attribute("jiku.valid", json.Text("bits:" + bytes.base64(packed)?))
+  }
+  if z.metadata_json(meta)?.byte_len() > 65536 {
+    return Err("Zarr metadata exceeds 64 KiB after mask packing")
+  }
   Ok(z.ZArray { meta, values: values(a) })
 }
 
@@ -426,15 +423,15 @@ pub fn from_zarr(a: z.ZArray) -> Result[DataArray, String] {
     match m.attribute("jiku.axis." + name) {
       None => { axes = axes.push(positions(name, m.shape[i])?) },
       Some(raw) => {
-        let parts = raw.as_array().ok_or(name)?
+        let parts = raw.as_array().ok_or(name + ": invalid Zarr axis metadata")?
         if parts.len() != 3 {
-          return Err(name)
+          return Err(name + ": expected three axis fields")
         }
-        let numeric = parts[0].as_bool().ok_or(name)?
-        let unit = parts[1].as_string().ok_or(name)?
+        let numeric = parts[0].as_bool().ok_or(name + ": invalid Zarr axis metadata")?
+        let unit = parts[1].as_string().ok_or(name + ": invalid Zarr axis metadata")?
         let mut labels: Array[Label] = []
-        for x in parts[2].as_array().ok_or(name)? {
-          labels = labels.push(if numeric { Num(x.as_f64().ok_or(name)?) } else { Text(x.as_string().ok_or(name)?) })
+        for x in parts[2].as_array().ok_or(name + ": invalid Zarr axis metadata")? {
+          labels = labels.push(if numeric { Num(x.as_f64().ok_or(name + ": invalid Zarr axis metadata")?) } else { Text(x.as_string().ok_or(name + ": invalid Zarr axis metadata")?) })
         }
         if labels.len() != m.shape[i] {
           return Err(name + ": shape mismatch")
@@ -449,7 +446,19 @@ pub fn from_zarr(a: z.ZArray) -> Result[DataArray, String] {
       for x in a.values { valid = valid.push(true) }
     },
     Some(raw) => {
-      for x in raw.as_array().ok_or("invalid mask")? { valid = valid.push(x.as_bool().ok_or("invalid mask")?) }
+      if let Some(encoded) = raw.as_string() {
+        if !encoded.starts_with("bits:") {
+          return Err("unknown jiku.valid encoding")
+        }
+        let packed = bytes.from_base64(encoded.substring(5, encoded.len()).unwrap())?
+        if packed.len() != (a.values.len() + 7) / 8 {
+          return Err("jiku.valid bit count mismatch")
+        }
+        for i in 0..<a.values.len() { valid = valid.push((packed[i / 8] & (1 << (i % 8))) != 0) }
+      } else {
+        // 0.1 stores an array of booleans.
+        for x in raw.as_array().ok_or("invalid mask")? { valid = valid.push(x.as_bool().ok_or("invalid mask")?) }
+      }
     },
   }
   masked(axes, a.values, valid, m.units().unwrap_or(""))
@@ -524,11 +533,20 @@ fn relabel(axis: Axis, labels: Array[Label]) -> Result[Axis, String] {
 pub fn select(a: DataArray, name: String, labels: Array[Label]) -> Result[DataArray, String] {
   let axis = dimension(a, name)?
   for x in labels {
+    if is_number(x) != axis.numeric {
+      return Err(name + ": coordinate type mismatch")
+    }
     if axis.index.get(key(x)).is_none() {
       return Err(name + ": missing " + key(x))
     }
   }
-  reindex(a, relabel(axis, labels)?)
+  let subset = reindex(a, relabel(axis, labels)?)?
+  if !axis.positional {
+    return Ok(subset)
+  }
+  let mut axes = subset.axes
+  axes[find(axes, name)] = positions(name, labels.len())?
+  masked(axes, values(subset), subset.valid, subset.unit)
 }
 
 pub fn take(a: DataArray, name: String, indices: Array[Int]) -> Result[DataArray, String] {
@@ -554,7 +572,7 @@ pub fn nearest(a: DataArray, name: String, target: F64) -> Result[DataArray, Str
   let mut best = 0
   let mut distance = F64.INFINITY
   for i in 0..<axis.labels.len() {
-    let d = match axis.labels[i] { Num(v) => (v - target).abs(), _ => F64.INFINITY }
+    let d = match axis.labels[i] { Num(v) => if target.abs() > 8.0e307 { (v * 0.5 - target * 0.5).abs() } else { (v - target).abs() }, _ => F64.INFINITY }
     if d < distance {
       best = i
       distance = d
@@ -613,22 +631,49 @@ pub fn zip_with(a: DataArray, b: DataArray, mode: Join, unit: String, f: fn(F64,
   masked(l.axes, xs, valid, unit)
 }
 
-fn product_unit(x: String, y: String) -> String {
-  if x == "" {
-    return y
+// Express products as a numeric scale and the seven SI exponents.
+// Reference times are meaningful for coordinates, not for their differences.
+fn interval_unit(unit: String) -> String {
+  match unit.split_once(" since ") { Some((u, _)) => u, None => unit }
+}
+
+fn unit_power(x: String, y: String, power: Int) -> Result[String, String] {
+  let a = unitslib.parse(x)?
+  let b = unitslib.parse(y)?
+  if a.offset != 0.0 || b.offset != 0.0 || a.epoch.is_some() || b.epoch.is_some() {
+    return Err("convert affine values to absolute units before combining")
   }
-  if y == "" {
-    return x
+  if power < -16 || power > 16 {
+    return Err("unsupported unit power")
   }
-  "(" + x + ")*(" + y + ")"
+  if y == "" || power == 0 {
+    return Ok(x)
+  }
+  if x == "" && power == 1 {
+    return Ok(y)
+  }
+  let scale = a.scale * b.scale.powi(power)
+  if !scale.is_finite() || scale <= 0.0 {
+    return Err("unit scale overflow")
+  }
+  let names = ["kg", "m", "s", "A", "K", "mol", "cd"]
+  let mut terms: Array[String] = []
+  if scale != 1.0 { terms = terms.push(scale.to_string()) }
+  for i in 0..<7 {
+    let exponent = a.dims[i] + power * b.dims[i]
+    if exponent != 0 { terms = terms.push(names[i] + "^" + exponent.to_string()) }
+  }
+  let unit = terms.join(" ")
+  let _ = unitslib.parse(unit)?
+  Ok(unit)
 }
 
 pub fn mul(a: DataArray, b: DataArray) -> Result[DataArray, String] {
-  zip_with(a, b, Exact, product_unit(a.unit, b.unit), fn(x: F64, y: F64) { x * y })
+  zip_with(a, b, Exact, unit_power(a.unit, b.unit, 1)?, fn(x: F64, y: F64) { x * y })
 }
 
 pub fn div(a: DataArray, b: DataArray) -> Result[DataArray, String] {
-  let unit = if a.unit == b.unit { "" } else if b.unit == "" { a.unit } else if a.unit == "" { "1/(" + b.unit + ")" } else { "(" + a.unit + ")/(" + b.unit + ")" }
+  let unit = unit_power(a.unit, b.unit, -1)?
   zip_with(a, b, Exact, unit, fn(x: F64, y: F64) { x / y })
 }
 
@@ -636,7 +681,7 @@ pub fn scale(a: DataArray, k: F64) -> Result[DataArray, String] { map(a, fn(x: F
 pub fn offset(a: DataArray, k: F64) -> Result[DataArray, String] { map(a, fn(x: F64) { x + k }) }
 
 pub fn pow(a: DataArray, k: Int) -> Result[DataArray, String] {
-  let unit = if a.unit == "" || k == 0 { "" } else if k == 1 { a.unit } else { "(" + a.unit + ")^" + k.to_string() }
+  let unit = if a.unit == "" || k == 0 { "" } else { unit_power("", a.unit, k)? }
   masked(a.axes, values(map(a, fn(x: F64) { x.pow(k.to_f64()) })?), a.valid, unit)
 }
 
@@ -708,11 +753,13 @@ fn statistic(xs: Array[F64], op: Stat) -> Option[F64] {
     if x < lo { lo = x }
     if x > hi { hi = x }
     let delta = x - avg
-    avg += delta / (i + 1).to_f64()
+    if !delta.is_finite() && x.is_finite() && avg.is_finite() {
+      avg = avg * (i.to_f64() / (i + 1).to_f64()) + x / (i + 1).to_f64()
+    } else { avg += delta / (i + 1).to_f64() }
     m2 += delta * (x - avg)
   }
   Some(match op {
-    Sum => total, Average => total / n.to_f64(), Minimum => lo, Maximum => hi,
+    Sum => total, Average => avg, Minimum => lo, Maximum => hi,
     Variance => m2 / n.to_f64(), StdDev => (m2 / n.to_f64()).sqrt(),
     Median => {
       let sorted = xs.sorted()
@@ -722,8 +769,8 @@ fn statistic(xs: Array[F64], op: Stat) -> Option[F64] {
   })
 }
 
-fn stat_unit(unit: String, op: Stat) -> String {
-  match op { Count => "", Variance => product_unit(unit, unit), _ => unit }
+fn stat_unit(unit: String, op: Stat) -> Result[String, String] {
+  match op { Count => Ok(""), Variance => unit_power("", unit, 2), _ => Ok(unit) }
 }
 
 pub fn reduce(a: DataArray, name: String, unit: String, f: fn(Array[F64]) -> Option[F64]) -> Result[DataArray, String] {
@@ -749,7 +796,7 @@ pub fn reduce(a: DataArray, name: String, unit: String, f: fn(Array[F64]) -> Opt
 }
 
 pub fn aggregate(a: DataArray, name: String, op: Stat) -> Result[DataArray, String] {
-  reduce(a, name, stat_unit(a.unit, op), fn(xs: Array[F64]) { statistic(xs, op) })
+  reduce(a, name, stat_unit(a.unit, op)?, fn(xs: Array[F64]) { statistic(xs, op) })
 }
 
 pub fn sum(a: DataArray, name: String) -> Result[DataArray, String] { aggregate(a, name, Sum) }
@@ -780,7 +827,7 @@ pub fn rolling(a: DataArray, name: String, width: Int, min_valid: Int, op: Stat)
     out = out.push(value.unwrap_or(0.0))
     valid = valid.push(value.is_some())
   }
-  masked(a.axes, out, valid, stat_unit(a.unit, op))
+  masked(a.axes, out, valid, stat_unit(a.unit, op)?)
 }
 
 fn names_of(axes: Array[Axis]) -> Array[String] {
@@ -812,9 +859,9 @@ pub fn concat(parts: Array[DataArray], name: String) -> Result[DataArray, String
       return Err("concat exceeds size limit")
     }
     let aligned = transpose(part, order)?
-    labels = labels.concat(here.labels)
-    xs = xs.concat(values(aligned))
-    valid = valid.concat(aligned.valid)
+    for item in here.labels { labels = labels.push(item) }
+    for item in values(aligned) { xs = xs.push(item) }
+    for item in aligned.valid { valid = valid.push(item) }
   }
   let joined = if axis.positional { positions(name, labels.len())? } else { relabel(axis, labels)? }
   transpose(masked([joined].concat(rest), xs, valid, first.unit)?, names_of(first.axes))
@@ -831,14 +878,14 @@ pub fn stack(parts: Array[DataArray], axis: Axis) -> Result[DataArray, String] {
   let mut valid: Array[Bool] = []
   for a in parts {
     if a.unit != first.unit {
-      return Err("stack: incompatible units")
+      return Err("stack units: " + first.unit + " vs " + a.unit)
     }
     for ax in first.axes {
       let _ = merge_axis(ax, dimension(a, ax.name)?, Exact)?
     }
     let b = transpose(a, names_of(first.axes))?
-    xs = xs.concat(values(b))
-    valid = valid.concat(b.valid)
+    for item in values(b) { xs = xs.push(item) }
+    for item in b.valid { valid = valid.push(item) }
   }
   masked(axes, xs, valid, first.unit)
 }
@@ -868,10 +915,12 @@ pub fn groupby(a: DataArray, name: String, groups: Array[String], op: Stat) -> R
   transpose(stack(parts, strings(name, order)?)?, names_of(a.axes))
 }
 
-fn coords_of(axis: Axis) -> Result[Array[F64], String] {
+fn coords_of(axis: Axis) -> Result[Array[F64], String] { coordinates(axis, 2) }
+
+fn coordinates(axis: Axis, minimum: Int) -> Result[Array[F64], String] {
   let mut xs: Array[F64] = []
-  if !axis.numeric || axis.labels.len() < 2 {
-    return Err(axis.name + ": need two or more numeric coordinates")
+  if axis.positional || !axis.numeric || axis.labels.len() < minimum {
+    return Err(axis.name + ": need at least " + minimum.to_string() + " physical numeric coordinates")
   }
   for label in axis.labels {
     let x = match label { Num(v) => v, _ => {
@@ -913,7 +962,7 @@ pub fn interpolate_na(a: DataArray, name: String) -> Result[DataArray, String] {
 pub fn integrate(a: DataArray, name: String) -> Result[DataArray, String] {
   let axis = dimension(a, name)?
   let coords = coords_of(axis)?
-  reduce(a, name, product_unit(a.unit, axis.unit), fn(xs: Array[F64]) -> Option[F64] {
+  reduce(a, name, unit_power(a.unit, interval_unit(axis.unit), 1)?, fn(xs: Array[F64]) -> Option[F64] {
     if xs.len() != coords.len() {
       return None
     }
@@ -947,7 +996,7 @@ pub fn differentiate(a: DataArray, name: String) -> Result[DataArray, String] {
       }
     }
   }
-  let unit = if axis.unit == "" { a.unit } else if a.unit == "" { "1/(" + axis.unit + ")" } else { "(" + a.unit + ")/(" + axis.unit + ")" }
+  let unit = unit_power(a.unit, interval_unit(axis.unit), -1)?
   masked(a.axes, out, valid, unit)
 }
 
@@ -956,10 +1005,20 @@ pub fn spectrum(a: DataArray, frequency_name: String) -> Result[DataArray, Strin
     return Err("spectrum requires one complete axis")
   }
   let time = a.axes[0]
-  let t = unitslib.convert(coords_of(time)?, time.unit, "s")?
-  let dt = t[1] - t[0]
-  for i in 2..<t.len() {
-    if (t[i] - t[i - 1] - dt).abs() > 1e-9 * dt {
+  let t = coords_of(time)?
+  let u = unitslib.parse(time.unit)?
+  if u.offset != 0.0 || !u.same_dimension(unitslib.parse("s")?) {
+    return Err("time axis required")
+  }
+  let step = (t[t.len() - 1] - t[0]) / (t.len() - 1).to_f64()
+  let dt = step * u.scale
+  if dt <= 0.0 || !dt.is_finite() {
+    return Err("invalid sampling period")
+  }
+  for i in 1..<t.len() {
+    let error = (t[i] - t[0] - step * i.to_f64()).abs()
+    let tolerance = 1e-9 * step + (t[i].abs() + t[0].abs()) * 2.220446049250313e-16
+    if error > tolerance {
       return Err("uneven sampling")
     }
   }
@@ -994,14 +1053,20 @@ pub fn resample(a: DataArray, name: String, width: F64, origin: F64, op: Stat) -
   if !width.is_finite() || width <= 0.0 || !origin.is_finite() {
     return Err("invalid bin width or origin")
   }
-  let coords = coords_of(ax)?
+  let coords = coordinates(ax, 1)?
   let mut groups: Array[String] = []
   let mut labels: Array[F64] = []
   for x in coords {
     let bucket = ((x - origin) / width).floor()
-    let start = origin + bucket * width
+    let mut start = origin + bucket * width
+    if start > x { start = origin + (bucket - 1.0) * width }
+    else if x >= start + width { start = origin + (bucket + 1.0) * width }
+    if !start.is_finite() || start > x || x >= start + width {
+      return Err("bin boundary not representable at this precision")
+    }
+    if start == 0.0 { start = 0.0 }
     if labels.is_empty() || labels[labels.len() - 1] != start { labels = labels.push(start) }
-    groups = groups.push(start.to_string())
+    groups = groups.push(key(Num(start)))
   }
   let result = groupby(a, name, groups, op)?
   let mut axes = result.axes
@@ -1029,7 +1094,7 @@ pub fn merge(vars: Array[(String, DataArray)], mode: Join) -> Result[Map[String,
 // Left-biased coalescing for partially populated measurements.
 pub fn combine_first(a: DataArray, b: DataArray) -> Result[DataArray, String] {
   if a.unit != b.unit {
-    return Err("incompatible value units")
+    return Err("value units: " + a.unit + " vs " + b.unit)
   }
   let (l, r) = align_with(a, b, Outer)?
   let mut xs = values(l)
@@ -1066,6 +1131,12 @@ pub fn map_values[T, U](a: Labeled[T], f: fn(T) -> U, unit: String) -> Result[La
   labeled(a.axes, a.values.iter().map(f).collect(), a.valid, unit, a.attributes)
 }
 
+pub fn map_valid[T, U](a: Labeled[T], f: fn(T) -> U, fill: U, unit: String) -> Result[Labeled[U], String] {
+  let mut xs: Array[U] = []
+  for i in 0..<a.values.len() { xs = xs.push(if a.valid[i] { f(a.values[i]) } else { fill }) }
+  labeled(a.axes, xs, a.valid, unit, a.attributes)
+}
+
 pub fn numeric[T](a: Labeled[T], f: fn(T) -> F64, unit: String) -> Result[DataArray, String] {
   let mut xs: Array[F64] = []
   for i in 0..<a.values.len() { xs = xs.push(if a.valid[i] { f(a.values[i]) } else { 0.0 }) }
@@ -1099,7 +1170,7 @@ pub fn matmul(a: DataArray, b: DataArray) -> Result[DataArray, String] {
   let _ = merge_axis(left, right, Exact)?
   let axes = [a.axes[0], b.axes[1]]
   let _ = size(axes)?
-  array(axes, np.values(np.matmul(a.data, b.data)?), product_unit(a.unit, b.unit))
+  array(axes, np.values(np.matmul(a.data, b.data)?), unit_power(a.unit, b.unit, 1)?)
 }
 
 // A producer supplies one bounded chunk on demand. Chunk counts may exceed

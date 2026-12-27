@@ -1,0 +1,11 @@
+import jiku as j
+import std.fs
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem } {
+  let a = await j.read_csv_files(["a.csv", "b.csv"], ["time"], "v", "V", "time")?
+  assert j.values(a) == [1.0, 2.0, 3.0]
+  let x = j.from_hdf5(await fs.read_bytes("input.h5")?, "/samples", a.axes, "V")?
+  assert j.values(x) == j.values(a)
+  let ds = j.bundle([("volts", a), ("reference", x)])?
+  await fs.write_text("out.json", j.encode_dataset(ds)?)
+}

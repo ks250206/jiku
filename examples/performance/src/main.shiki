@@ -1,0 +1,24 @@
+import jiku as j
+
+fn block(i: Int) -> Result[j.DataArray, String] {
+  j.array([j.positions("n", 4096)?], Array.filled(4096, i.to_f64()), "A")
+}
+
+@bench
+fn benchmark() { transforms() }
+
+fn transforms() {
+  let source = j.chunks(1, block).unwrap()
+  let mapped = j.transform_chunks(source, [j.Shift(2.0), j.Square], false)
+  assert j.values(j.chunk(mapped, 0).unwrap())[4095] == 4.0
+}
+
+fn main() {
+  transforms()
+  let a = j.from_csv("t,x\n1,2\n2,3\n", ["t"], "x", "A").unwrap()
+  let b = j.from_parquet(j.to_parquet(a, "x").unwrap(), ["t"], "x", "A").unwrap()
+  assert j.values(b) == [2.0, 3.0]
+  let many = j.chunks(257, block).unwrap()
+  let n = j.fold_chunks(many, 0, fn(n: Int, a: j.DataArray) { Ok(n + a.valid.len()) }).unwrap()
+  assert n == 1052672
+}

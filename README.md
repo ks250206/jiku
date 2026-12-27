@@ -6,7 +6,7 @@ Labeled multidimensional arrays and coordinate alignment for Shiki.
 
 ## 使い方
 
-[Shiki 0.13.0（4035eef）](https://github.com/ks250206/shiki-lang/tree/4035eef42f653e2b321ab59a91e9a6ecc896c72f) の Linux Interpreter で確認しています。CLI を PATH に置き、このリポジトリで `shiki test` を実行してください。利用側のプロジェクトからは `shiki add jiku --path ../jiku` で追加できます。
+[Shiki 0.13.0 開発版（51c83cb）](https://github.com/ks250206/shiki-lang/tree/51c83cb45101867aadb9c1361a2b77a87b8ce948) の Linux Interpreter で確認しています。CLI を PATH に置き、このリポジトリで `shiki test` を実行してください。利用側のプロジェクトからは `shiki add jiku --path ../jiku` で追加できます。
 
 ```shiki
 import jiku as j
@@ -58,7 +58,7 @@ import jiku as j
 ## 型とメモリ
 
 - labeled は値の型と文字列属性を保存します。at で座標指定し、map_values で型を変換します。numeric に F64 への変換関数を渡すと DataArray の演算に進めます。整数や複素数を変換する際の精度と投影方法は利用者が選びます。
-- chunks(count, load) は呼び出すまでデータを読みません。map_chunks で変換を登録し、chunk で個別取得、fold_chunks で逐次集計します。上限は1チャンクごとに適用します。再取得時は再計算します。チャンク境界をまたぐ窓は呼び出し側で前の値を引き継いでください。
+- chunks(count, load) は呼び出すまでデータを読みません。map_chunks で変換を登録し、chunk で個別取得、fold_chunks で逐次集計します。上限は1チャンクごとに適用します。再取得時は再計算します。チャンク境界をまたぐ窓には fold_rolling が使えます。
 - [操作別の例](tests/operations.shiki) と [周波数解析](examples/spectrum/src/main.shiki) を参照してください。周波数解析は Linux の Interpreter と Native で確認しました。
 
 ### 座標・欠損値の扱い
@@ -66,3 +66,30 @@ import jiku as j
 - 位置軸を select、take、slice、dropna で抽出すると0始まりに振り直します。補間、微積分、resample、spectrum には位置軸ではなく数値座標を指定してください。resample は1点から使えます。浮動小数点で区間境界を表現できない場合はエラーです。
 - map_values は欠損の格納値にも変換関数を適用します。欠損を処理せず代替値を入れるときは map_valid に変換関数、代替値、単位を渡します。
 - Zarr の有効性マスクは全件有効なら省略します。欠損がある場合は各バイトの下位から順に8要素を格納し、Base64 で記録します。従来の真偽値配列も読み込めます。座標やマスクを含むメタデータが64 KiBを超える場合は書き出し前にエラーになります。
+
+## 表と複数変数の扱い
+
+~~~shiki
+import jiku as j
+
+@test fn measurements() -> Result[Unit, String] {
+  let a = j.from_csv("t,site,v\n1,A,1\n1,B,3\n2,B,5\n", ["t", "site"], "v", "V")?
+  let ds = j.bundle([("voltage", a), ("total", j.sum(a, "site")?)])?
+  let only_b = j.select_dataset(ds, "site", [j.Text("B")])?
+  assert j.values(j.variable(only_b, "voltage")?) == [3.0, 5.0]
+  Ok(())
+}
+~~~
+
+- `bundle` は共有軸の座標と単位を検証します。`select_dataset` は指定した軸を持つ変数を選択し、他の変数を保持します。`map_dataset` で変数ごとに計算できます。`encode_dataset` と `decode_dataset` は軸、位置軸の区別、値、単位、欠損マスクを JSON で保存・復元します。有限値が対象です。
+- `from_frame` と `to_frame` で std.data の表と相互変換できます。`from_csv` と `to_csv` は文字列、`from_parquet` と `to_parquet` はバイト配列を扱います。1行が1つの座標組です。初出順に軸を作り、重複はエラー、存在しない組は欠損になります。CSV の型推論で先頭のゼロが消える識別子は、文字列型を指定した DataFrame を使ってください。表形式の読み戻し時に軸の単位や位置軸の情報は復元されません。
+- `read_csv_files` は指定順に読み、指定した軸で連結します。`from_hdf5` は数値データセットの形を検証します。書き出しには Python と h5py を使い、`python tools/hdf5_export.py data.json out.h5` で変数別に values・valid・axes と属性 unit を出力します。[入出力例](examples/exchange/src/main.shiki) と [実行手順](tests/exchange.py)
+- `stack_dims` は隣接した複数軸を位置軸にまとめます。`unstack_dims` には元の軸を順番どおりに渡します。
+- `quantile` は線形補間、`weighted_mean` は非負の重み、`correlation` は同じ軸を持つ配列の Pearson 相関です。後者2つは両方有効な観測を使い、全体の値を返します。`calendar` はタイムゾーンを指定し、年・年月・曜日別に集計します。
+- `fold_rolling` は直前の窓に必要な部分を保持します。現在のチャンクと保持部分の合計を1配列の上限以内にしてください。`aggregate_chunks` は中央値以外の統計量を1回の走査で計算します。`transform_chunks` は Scale・Shift・Square・Root の列を遅延実行し、中間配列を作らず各要素に順番に適用します。最後の引数が true なら par_map を使います。[検証例](tests/dataset.shiki)
+
+## API と互換性
+
+[公開 API 一覧](API.md) と [変更履歴](CHANGELOG.md) を参照してください。既存の Result 戻り値を保ち、必要な箇所で `context("load", result)` を使うと、ライブラリ名、操作名、元のエラーを持つ Failure に変換できます。
+
+`shiki test` でテストを実行します。`python tools/quality.py` は API 一覧と実装の一致を検査し、[性能測定用の例](examples/performance/src/main.shiki) を Interpreter で測定します。中央値が設定した上限を超えると失敗します。実行環境の差を考慮した粗い検査です。公開 API の変更時は互換性と移行方法を確認して変更履歴に記載し、`python tools/quality.py --update` で一覧を更新します。将来廃止する API は削除前に代替手段を案内します。

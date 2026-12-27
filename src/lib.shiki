@@ -1,3 +1,7 @@
+import std.data as df
+import std.parquet
+import std.hdf5
+import std.fs
 import std.time
 import std.bytes
 import std.units as unitslib
@@ -1205,4 +1209,422 @@ pub fn fold_chunks[T](c: Chunks, initial: T, f: fn(T, DataArray) -> Result[T, St
   let mut state = initial
   for i in 0..<c.count { state = f(state, chunk(c, i)?)? }
   Ok(state)
+}
+
+// Dataset owns a stable variable order. Variables may have different dimensions.
+pub struct Dataset { pub variables: Array[(String, DataArray)], index: Map[String, DataArray] }
+
+pub fn bundle(vars: Array[(String, DataArray)]) -> Result[Dataset, String] {
+  Ok(Dataset { variables: vars, index: dataset(vars)? })
+}
+
+pub fn variable(ds: Dataset, name: String) -> Result[DataArray, String] {
+  ds.index.get(name).ok_or("unknown variable: " + name)
+}
+
+pub fn map_dataset(ds: Dataset, f: fn(String, DataArray) -> Result[DataArray, String]) -> Result[Dataset, String] {
+  let mut vars: Array[(String, DataArray)] = []
+  for (name, a) in ds.variables { vars = vars.push((name, f(name, a)?)) }
+  bundle(vars)
+}
+
+pub fn select_dataset(ds: Dataset, axis: String, labels: Array[Label]) -> Result[Dataset, String] {
+  let mut seen = false
+  let mut vars: Array[(String, DataArray)] = []
+  for (name, a) in ds.variables {
+    if find(a.axes, axis) >= 0 {
+      seen = true
+      vars = vars.push((name, select(a, axis, labels)?))
+    } else { vars = vars.push((name, a)) }
+  }
+  if !seen {
+    return Err("unknown axis: " + axis)
+  }
+  bundle(vars)
+}
+
+struct StoredAxis { name: String, labels: Array[Label], unit: String, numeric: Bool, positional: Bool }
+struct StoredArray { name: String, axes: Array[StoredAxis], xs: Array[F64], valid: Array[Bool], unit: String }
+
+pub fn encode_dataset(ds: Dataset) -> Result[String, String] {
+  let mut items: Array[StoredArray] = []
+  for (name, a) in ds.variables {
+    let axes = a.axes.iter().map(fn(x: Axis) { StoredAxis { name: x.name, labels: x.labels, unit: x.unit, numeric: x.numeric, positional: x.positional } }).collect()
+    items = items.push(StoredArray { name, axes, xs: values(a), valid: a.valid, unit: a.unit })
+  }
+  Json.encode(items)
+}
+
+pub fn decode_dataset(text: String) -> Result[Dataset, String] {
+  let items: Array[StoredArray] = Json.decode(text)?
+  let mut vars: Array[(String, DataArray)] = []
+  for item in items {
+    let mut axes: Array[Axis] = []
+    for ax in item.axes {
+      let x = make_axis(ax.name, ax.labels, ax.unit, ax.numeric, ax.positional)?
+      if ax.positional && x != positions(ax.name, ax.labels.len())? {
+        return Err("invalid position axis")
+      }
+      axes = axes.push(x)
+    }
+    vars = vars.push((item.name, masked(axes, item.xs, item.valid, item.unit)?))
+  }
+  bundle(vars)
+}
+
+// Materialize one coordinate tuple per cell, including missing cells.
+pub fn to_frame(a: DataArray, field: String) -> Result[df.DataFrame, String] {
+  let mut cols: Array[df.Column] = []
+  for i in 0..<a.axes.len() {
+    let ax = a.axes[i]
+    let mut ns: Array[F64] = []
+    let mut ss: Array[String] = []
+    for k in 0..<a.data.size {
+      let label = ax.labels[k / a.data.strides[i] % ax.labels.len()]
+      match label { Num(x) => { ns = ns.push(x) }, Text(x) => { ss = ss.push(x) } }
+    }
+    cols = cols.push(if ax.numeric { df.Floats(df.series(ax.name, ns)) } else { df.Strings(df.series(ax.name, ss)) })
+  }
+  let xs = values(a)
+  let mut ys: Array[Option[F64]] = []
+  for i in 0..<xs.len() { ys = ys.push(if a.valid[i] { Some(xs[i]) } else { None }) }
+  df.frame(cols.push(df.Floats(df.nullable(field, ys))))
+}
+
+fn column_values(frame: df.DataFrame, name: String) -> Result[Array[Option[F64]], String] {
+  match df.column(frame, name)? {
+    df.Floats(col) => Ok(col.values),
+    df.Ints(col) => {
+      let mut xs: Array[Option[F64]] = []
+      for v in col.values {
+        if v.is_some() && (v.unwrap() > 9007199254740991 || v.unwrap() < -9007199254740991) {
+          return Err(name + ": integer loses precision")
+        }
+        xs = xs.push(v.map(fn(x: Int) { x.to_f64() }))
+      }
+      Ok(xs)
+    },
+    df.Strings(col) => {
+      let mut missing: Array[Option[F64]] = []
+      for value in col.values {
+        if value.is_some() {
+          return Err(name + ": numeric column required")
+        }
+        missing = missing.push(None)
+      }
+      Ok(missing)
+    },
+    _ => Err(name + ": numeric column required"),
+  }
+}
+
+pub fn from_frame(frame: df.DataFrame, dims: Array[String], field: String, unit: String) -> Result[DataArray, String] {
+  if dims.contains(field) || dims.len() > 16 || frame.rows > 1048576 {
+    return Err("invalid table dimensions")
+  }
+  let mut axes: Array[Axis] = []
+  let mut offsets = Array.filled(frame.rows, 0)
+  for name in dims {
+    let mut labels: Array[Label] = []
+    let numeric = match df.column(frame, name)? {
+      df.Strings(col) => {
+        for v in col.values { labels = labels.push(Text(v.ok_or(name + ": null coordinate")?)) }
+        false
+      },
+      _ => {
+        for v in column_values(frame, name)? { labels = labels.push(Num(v.ok_or(name + ": null coordinate")?)) }
+        true
+      },
+    }
+    let mut distinct: Array[Label] = []
+    let mut seen: Set[String] = Set.new()
+    for label in labels {
+      let k = key(label)
+      if !seen.contains(k) { distinct = distinct.push(label)
+        seen = seen.insert(k)
+      }
+    }
+    let ax = make_axis(name, distinct, "", numeric, false)?
+    axes = axes.push(ax)
+    let _ = size(axes)?
+    let mut next: Array[Int] = []
+    for i in 0..<frame.rows { next = next.push(offsets[i] * distinct.len() + ax.index.get(key(labels[i])).unwrap()) }
+    offsets = next
+  }
+  let vs = column_values(frame, field)?
+  let mut rows: Map[Int, Int] = Map.new()
+  for i in 0..<frame.rows {
+    if rows.get(offsets[i]).is_some() {
+      return Err("duplicate coordinates at row " + (i + 1).to_string())
+    }
+    rows = rows.insert(offsets[i], i)
+  }
+  let mut xs: Array[F64] = []
+  let mut mask: Array[Bool] = []
+  let count = size(axes)?
+  for k in 0..<count {
+    let v = match rows.get(k) { Some(i) => vs[i], None => None }
+    xs = xs.push(v.unwrap_or(0.0))
+    mask = mask.push(v.is_some())
+  }
+  masked(axes, xs, mask, unit)
+}
+
+pub fn from_csv(text: String, dims: Array[String], field: String, unit: String) -> Result[DataArray, String] {
+  from_frame(df.read_csv(text)?, dims, field, unit)
+}
+pub fn to_csv(a: DataArray, field: String) -> Result[String, String] { df.to_csv(to_frame(a, field)?) }
+pub fn to_parquet(a: DataArray, field: String) -> Result[Array[Int], String] {
+  parquet.encode_frame(to_frame(a, field)?, parquet.default_options())
+}
+pub fn from_parquet(raw: Array[Int], dims: Array[String], field: String, unit: String) -> Result[DataArray, String] {
+  from_frame(parquet.decode_frame(raw)?, dims, field, unit)
+}
+pub fn from_hdf5(raw: Array[Int], path: String, axes: Array[Axis], unit: String) -> Result[DataArray, String] {
+  let d = hdf5.decode(raw, path)?
+  if d.kind == hdf5.H5Text || d.shape != axes.iter().map(fn(a: Axis) { a.labels.len() }).collect() {
+    return Err(path + ": expected numeric dataset with matching dimensions")
+  }
+  for v in d.integers {
+    if v > 9007199254740991 || v < -9007199254740991 {
+      return Err(path + ": integer loses precision")
+    }
+  }
+  array(axes, d.values, unit)
+}
+pub async fn read_csv_files(paths: Array[String], dims: Array[String], field: String, unit: String, axis: String) -> Result[DataArray, String] effects { Async, FileSystem } {
+  let mut parts: Array[DataArray] = []
+  for path in paths { parts = parts.push(from_csv(await fs.read_text(path)?, dims, field, unit)?) }
+  concat(parts, axis)
+}
+
+// Flatten contiguous dimensions in row-major order. Keep the source axes
+// explicitly for a reversible unstack even when labels contain separators.
+pub fn stack_dims(a: DataArray, dims: Array[String], name: String) -> Result[DataArray, String] {
+  if dims.is_empty() {
+    return Err("empty dimensions")
+  }
+  let start = find(a.axes, dims[0])
+  if start < 0 || start + dims.len() > a.axes.len() {
+    return Err("unknown dimensions")
+  }
+  let end = start + dims.len()
+  let merged = a.axes.slice(start, end).unwrap()
+  if names_of(merged) != dims {
+    return Err("expected contiguous dimensions in order")
+  }
+  let first = a.axes.slice(0, start).unwrap().push(positions(name, size(merged)?)?)
+  masked(first.concat(a.axes.slice(end, a.axes.len()).unwrap()), values(a), a.valid, a.unit)
+}
+
+pub fn unstack_dims(a: DataArray, name: String, axes: Array[Axis]) -> Result[DataArray, String] {
+  let current = dimension(a, name)?
+  if axes.is_empty() || !current.positional || current.labels.len() != size(axes)? {
+    return Err("invalid unstack shape")
+  }
+  let i = find(a.axes, name)
+  let expanded = a.axes.slice(0, i).unwrap().concat(axes).concat(a.axes.slice(i + 1, a.axes.len()).unwrap())
+  masked(expanded, values(a), a.valid, a.unit)
+}
+
+pub fn quantile(a: DataArray, name: String, q: F64) -> Result[DataArray, String] {
+  if !q.is_finite() || q < 0.0 || q > 1.0 {
+    return Err("quantile outside [0,1]")
+  }
+  reduce(a, name, a.unit, fn(xs: Array[F64]) -> Option[F64] {
+    if xs.is_empty() {
+      return None
+    }
+    for x in xs { if x.is_nan() {
+      return Some(x)
+    }
+    }
+    let ys = xs.sorted()
+    let pos = q * (ys.len() - 1).to_f64()
+    let i = pos.floor().to_int().unwrap()
+    let t = pos - i.to_f64()
+    if t == 0.0 { Some(ys[i]) } else { Some(ys[i] * (1.0 - t) + ys[i + 1] * t) }
+  })
+}
+
+// Pairwise complete observations, with exact coordinate alignment.
+pub fn weighted_mean(a: DataArray, weights: DataArray) -> Result[F64, String] {
+  let (x, w) = align(a, weights)?
+  let xs = values(x)
+  let ws = values(w)
+  let mut total = 0.0
+  let mut mean = 0.0
+  for i in 0..<xs.len() {
+    if x.valid[i] && w.valid[i] {
+      if !ws[i].is_finite() || ws[i] < 0.0 {
+        return Err("invalid weight")
+      }
+      if ws[i] > 0.0 {
+        total += ws[i]
+        if !total.is_finite() {
+          return Err("weight overflow")
+        }
+        mean += (xs[i] - mean) * (ws[i] / total)
+      }
+    }
+  }
+  if total == 0.0 {
+    return Err("no positive weights")
+  }
+  Ok(mean)
+}
+
+pub fn correlation(a: DataArray, b: DataArray) -> Result[F64, String] {
+  if names_of(a.axes) != names_of(b.axes) {
+    return Err("correlation requires matching dimensions")
+  }
+  let (x, y) = align(a, b)?
+  let xs = values(x)
+  let ys = values(y)
+  let mut n = 0.0
+  let mut mx = 0.0
+  let mut my = 0.0
+  let mut xx = 0.0
+  let mut yy = 0.0
+  let mut xy = 0.0
+  for i in 0..<xs.len() {
+    if x.valid[i] && y.valid[i] {
+      n += 1.0
+      let dx = xs[i] - mx
+      let dy = ys[i] - my
+      mx += dx / n
+      my += dy / n
+      xx += dx * (xs[i] - mx)
+      yy += dy * (ys[i] - my)
+      xy += dx * (ys[i] - my)
+    }
+  }
+  if n < 2.0 || xx <= 0.0 || yy <= 0.0 {
+    return Err("undefined correlation")
+  }
+  Ok(xy / xx.sqrt() / yy.sqrt())
+}
+
+pub enum Calendar { Year, Month, Weekday }
+
+pub fn calendar(a: DataArray, name: String, period: Calendar, zone: String, op: Stat) -> Result[DataArray, String] {
+  let ax = dimension(a, name)?
+  if ax.unit != "ms since 1970-01-01 00:00:00" {
+    return Err("expected timestamps")
+  }
+  let mut groups: Array[String] = []
+  for x in coordinates(ax, 1)? {
+    let ms = x.to_int().ok_or("invalid timestamp")?
+    if ms.to_f64() != x {
+      return Err("fractional milliseconds")
+    }
+    let d = time.to_date(time.from_millis(ms)?, zone)?
+    let parts = time.date_parts(d)?
+    let month = if parts.month < 10 { "0" } else { "" }
+    groups = groups.push(match period {
+      Year => parts.year.to_string(),
+      Month => parts.year.to_string() + "-" + month + parts.month.to_string(),
+      Weekday => time.weekday(d)?.to_string(),
+    })
+  }
+  groupby(a, name, groups, op)
+}
+
+// A fused, lazy chain of element-wise maps. Each chunk is loaded once per
+// request. The parallel path has the same output ordering as the serial path.
+pub enum Transform { Scale(F64), Shift(F64), Square, Root }
+fn transformed(x: F64, valid: Bool, ops: Array[Transform]) -> F64 {
+  if !valid {
+    return x
+  }
+  let mut v = x
+  for op in ops { v = match op { Scale(k) => v * k, Shift(k) => v + k, Square => v * v, Root => v.sqrt() } }
+  v
+}
+pub fn transform_chunks(c: Chunks, ops: Array[Transform], parallel: Bool) -> Chunks {
+  map_chunks(c, fn(a: DataArray) -> Result[DataArray, String] {
+    let xs = values(a)
+    let mask = a.valid
+    let ys = if parallel { (0..<xs.len()).collect().par_map(fn(i: Int) { transformed(xs[i], mask[i], ops) }) } else { (0..<xs.len()).map(fn(i: Int) { transformed(xs[i], mask[i], ops) }).collect() }
+    masked(a.axes, ys, a.valid, a.unit)
+  })
+}
+
+pub fn fold_rolling[T](c: Chunks, name: String, width: Int, minimum: Int, op: Stat, initial: T, emit: fn(T, DataArray) -> Result[T, String]) -> Result[T, String] {
+  if width < 1 || width > 1048576 || minimum < 1 || minimum > width {
+    return Err("invalid window")
+  }
+  let mut state = initial
+  let mut carry: Option[DataArray] = None
+  for i in 0..<c.count {
+    let current = chunk(c, i)?
+    let count = dimension(current, name)?.labels.len()
+    let joined = match carry { None => current, Some(last) => concat([last, current], name)? }
+    let n = dimension(joined, name)?.labels.len()
+    let result = rolling(joined, name, width, minimum, op)?
+    state = emit(state, take(result, name, ((n - count)..<n).collect())?)?
+    let start = if n >= width { n - width + 1 } else { 0 }
+    carry = Some(take(joined, name, (start..<n).collect())?)
+  }
+  Ok(state)
+}
+
+// Optional structured error boundary. Keep the original Result signatures
+// so that callers can continue to propagate errors with ?.
+pub struct Failure { pub library: String, pub operation: String, pub detail: String }
+
+pub fn context[T](operation: String, result: Result[T, String]) -> Result[T, Failure] {
+  match result {
+    Ok(value) => Ok(value),
+    Err(detail) => Err(Failure { library: "jiku", operation, detail }),
+  }
+}
+
+// One pass over the valid elements of all chunks, independent of chunk size.
+// Median needs order statistics and cannot be computed with this fixed state.
+pub fn aggregate_chunks(c: Chunks, op: Stat) -> Result[Option[F64], String] {
+  if op == Median {
+    return Err("exact median requires materialization")
+  }
+  let mut n = 0
+  let mut total = 0.0
+  let mut avg = 0.0
+  let mut m2 = 0.0
+  let mut lo = 0.0
+  let mut hi = 0.0
+  let mut unit = ""
+  let mut nan: Option[F64] = None
+  for i in 0..<c.count {
+    let a = chunk(c, i)?
+    if i > 0 && unit != a.unit {
+      return Err("changing unit at chunk " + i.to_string())
+    }
+    unit = a.unit
+    let xs = values(a)
+    for k in 0..<xs.len() {
+      if !a.valid[k] { continue }
+      let x = xs[k]
+      if x.is_nan() { nan = Some(x) }
+      if n == 0 || x < lo { lo = x }
+      if n == 0 || x > hi { hi = x }
+      n += 1
+      total += x
+      let delta = x - avg
+      if !delta.is_finite() && x.is_finite() && avg.is_finite() {
+        avg = avg * ((n - 1).to_f64() / n.to_f64()) + x / n.to_f64()
+      } else { avg += delta / n.to_f64() }
+      m2 += delta * (x - avg)
+    }
+  }
+  if op == Count {
+    return Ok(Some(n.to_f64()))
+  }
+  if n == 0 || nan.is_some() {
+    return Ok(nan)
+  }
+  Ok(Some(match op {
+    Sum => total, Minimum => lo, Maximum => hi, Average => avg,
+    Variance => m2 / n.to_f64(), StdDev => (m2 / n.to_f64()).sqrt(),
+    _ => return Err("unsupported statistic"),
+  }))
 }

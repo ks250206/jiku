@@ -1,0 +1,48 @@
+import jiku as j
+
+@test fn tidy() {
+  let csv = "time,site,v\n1,A,1.0\n2,B,4.0\n1,B,2.0\n"
+  let a = j.from_csv(csv, ["time", "site"], "v", "V").unwrap()
+  assert a.valid == [true, true, false, true]
+  assert j.values(a) == [1.0, 2.0, 0.0, 4.0]
+  assert j.from_csv(csv + "1,A,4\n", ["time", "site"], "v", "V").is_err()
+  let text = j.to_csv(a, "v").unwrap()
+  assert j.from_csv(text, ["time", "site"], "v", "V").unwrap().valid == a.valid
+  let bytes = j.to_parquet(a, "v").unwrap()
+  assert j.from_parquet(bytes, ["time", "site"], "v", "V").unwrap().valid == a.valid
+  let ds = j.bundle([("v", a), ("total", j.sum(a, "site").unwrap())]).unwrap()
+  let restored = j.decode_dataset(j.encode_dataset(ds).unwrap()).unwrap()
+  let only = j.select_dataset(restored, "site", [j.Text("B")]).unwrap()
+  assert j.values(j.variable(only, "v").unwrap()) == [2.0, 4.0]
+  assert j.values(j.variable(only, "total").unwrap()) == [3.0, 4.0]
+  let flat = j.stack_dims(a, ["time", "site"], "point").unwrap()
+  assert j.unstack_dims(flat, "point", a.axes).unwrap().valid == a.valid
+}
+
+@test fn across_boundaries() {
+  let chunks = j.chunks(3, fn(i: Int) {
+    let x = (2 * i + 1).to_f64()
+    j.array([j.positions("x", 2).unwrap()], [x, x + 1.0], "V")
+  }).unwrap()
+  let start: Array[F64] = []
+  let result = j.fold_rolling(chunks, "x", 4, 1, j.Average, start, fn(xs: Array[F64], a: j.DataArray) { Ok(xs.concat(j.values(a))) }).unwrap()
+  assert result == [1.0, 1.5, 2.0, 2.5, 3.5, 4.5]
+  assert j.aggregate_chunks(chunks, j.Average).unwrap() == Some(3.5)
+  assert j.aggregate_chunks(chunks, j.Sum).unwrap() == Some(21.0)
+  let mapped = j.transform_chunks(chunks, [j.Scale(2.0), j.Shift(1.0)], true)
+  assert j.values(j.chunk(mapped, 1).unwrap()) == [7.0, 9.0]
+}
+
+@test fn statistics() {
+  let t = j.timestamps("time", ["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z", "2024-02-02T00:00:00Z"]).unwrap()
+  let a = j.array([t], [1.0, 3.0, 5.0], "V").unwrap()
+  assert j.values(j.calendar(a, "time", j.Month, "UTC", j.Average).unwrap()) == [2.0, 5.0]
+  assert j.values(j.quantile(a, "time", 0.25).unwrap()) == [2.0]
+  assert j.correlation(a, a).unwrap() > 0.9999
+  assert j.weighted_mean(a, j.array([t], [1.0, 0.0, 1.0], "").unwrap()).unwrap() == 3.0
+}
+
+@test fn all_missing_column() {
+  let data = j.from_csv("x,value\na,\nb,\n", ["x"], "value", "").unwrap()
+  assert data.valid == [false, false]
+}

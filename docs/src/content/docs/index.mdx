@@ -1,0 +1,70 @@
+---
+title: Jiku 公式ガイド
+description: 軸名と座標で測定データを切り出し比較する Shiki 用多次元配列ライブラリ Jiku（軸）の公式ガイド。
+template: splash
+hero:
+  title: 'Jiku <span>軸</span>'
+  tagline: 軸名と座標・単位・欠損マスクを束ねて多次元配列を扱う Shiki 用ライブラリです。座標の並びが異なる測定データも軸名で整列・比較し、集計・補間・微積分・FFT・NetCDF / Zarr 出力まで一貫して記述できます。
+  image:
+    html: '<img src="./hero.svg" alt="Jiku のラベル付き多次元配列イメージ" />'
+  actions:
+    - text: はじめる
+      link: ./guide/start/
+      icon: right-arrow
+    - text: API リファレンス
+      link: ./reference/api/
+      variant: secondary
+---
+
+## 軸名と座標で揃えて比較する
+
+`jiku` の `DataArray` は、行優先の `F64` 配列に「軸名と座標（`Axis`）」「値の単位（`unit`）」「欠損マスク（`valid`）」を結び付けます。座標が一致しない配列どうしの演算は既定（`Exact`）で安全にエラーとなり、`Inner` や `Outer` を明示すると軸名と座標を揃えて計算します。
+
+```shiki
+import jiku as j
+
+@test fn spectrum() {
+  let f = j.numbers("周波数", [100.0, 10.0], "Hz").unwrap()
+  let g = j.numbers("周波数", [10.0, 1.0], "Hz").unwrap()
+  let a = j.array([f], [2.0, 4.0], "V").unwrap()
+  let b = j.array([g], [3.0, 5.0], "V").unwrap()
+
+  // 座標が異なるため既定の Exact 加算はエラーになる
+  assert j.add(a, b).is_err()
+
+  // Outer 結合で座標 [100.0, 10.0, 1.0] に整列して加算
+  let sum = j.add_with(a, b, j.Outer).unwrap()
+  assert sum.valid == [false, true, false]
+  assert j.values(sum)[1] == 7.0
+}
+```
+
+軸の順序を入れ替えても軸名で自動対応付けされるため、配列の次元番号を暗記して添字計算する必要はありません。
+
+## 目的から探す
+
+<div class="topics">
+  <a href="./guide/start/">
+    <strong>導入とはじめの一歩</strong>
+    <small>shiki.toml への追加、数値・文字列・位置・時刻軸の構築、最初のスペクトル解析サンプル</small>
+  </a>
+  <a href="./guide/selection/">
+    <strong>選択・範囲切り出し・軸操作</strong>
+    <small>sel / isel / slice / nearest による抽出、reindex と線形補間、転置・結合・欠損マスクの扱い</small>
+  </a>
+  <a href="./guide/operations/">
+    <strong>座標整列・演算・解析と入出力</strong>
+    <small>Join モードとブロードキャスト、SI 単位合成、集計・時系列・微積分・FFT、NetCDF / Zarr・Labeled・Chunks</small>
+  </a>
+  <a href="./reference/api/">
+    <strong>API リファレンス</strong>
+    <small>DataArray・Axis・Labeled・Chunks をはじめとする全公開型・全公開関数の正確な仕様一覧</small>
+  </a>
+</div>
+
+## 関連するガイド
+
+- [Shiki のガイド](https://ks250206.github.io/shiki-lang/)：Shiki 言語の文法、型システム、標準ライブラリ（`std.numpy`・`std.units`・`std.fft`・`std.netcdf`・`std.zarr`）
+- [Zairyo](https://ks250206.github.io/zairyo/)：材料科学・物性シミュレーション向け計算ライブラリ
+- [Gazo](https://ks250206.github.io/gazo/)：Shiki による画像処理・可視化ツール群
+- [shiki-ext](https://ks250206.github.io/shiki-ext/)：Shiki 向け拡張・連携ツールの公式ガイド

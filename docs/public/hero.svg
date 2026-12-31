@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 360" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">Jiku のラベル付き多次元配列フロー</title>
+  <desc id="hero-desc">軸名・座標・単位・欠損マスクを持つ DataArray から、選択・切り出し・座標整列を行い、比較や集計・スペクトル解析へつなぐ流れ</desc>
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fbfdff"/>
+      <stop offset="100%" stop-color="#e8f1fb"/>
+    </linearGradient>
+    <linearGradient id="cobalt-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d4e89"/>
+      <stop offset="100%" stop-color="#356fb4"/>
+    </linearGradient>
+    <filter id="card-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0f2948" flood-opacity="0.1"/>
+    </filter>
+    <marker id="arrow-cobalt" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2e67aa"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1d4e89"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="558" height="358" rx="18" fill="url(#bg-grad)" stroke="#cdddf0" stroke-width="1.5"/>
+
+  <!-- Top header bar -->
+  <text x="26" y="34" font-family="Inter, 'Hiragino Sans', 'Noto Sans JP', sans-serif" font-size="11.5" font-weight="700" fill="#1d4e89" letter-spacing="0.06em">LABELED AXES &amp; COORDINATE PIPELINE</text>
+  <line x1="26" y1="45" x2="534" y2="45" stroke="#d5e3f3" stroke-width="1"/>
+
+  <!-- Stage 1: Labeled Axes & Coordinates (2D measurement grid) -->
+  <g filter="url(#card-shadow)">
+    <rect x="24" y="64" width="170" height="232" rx="12" fill="#ffffff" stroke="#cdddf0" stroke-width="1.2"/>
+    <rect x="36" y="76" width="84" height="19" rx="9.5" fill="#e4effb"/>
+    <text x="78" y="89" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#1d4e89">DataArray</text>
+    <text x="180" y="89" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#4d647e">unit: "V"</text>
+
+    <!-- Column axis header -->
+    <text x="128" y="114" text-anchor="middle" font-family="Inter, 'Hiragino Sans', 'Noto Sans JP', sans-serif" font-size="10" font-weight="700" fill="#1d4e89">time [s]</text>
+    <text x="86" y="130" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#4d647e">0.0</text>
+    <text x="126" y="130" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#4d647e">1.0</text>
+    <text x="166" y="130" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#4d647e">2.0</text>
+
+    <!-- Row axis label -->
+    <text x="48" y="154" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#1d4e89">ch A</text>
+    <text x="48" y="186" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#1d4e89">ch B</text>
+
+    <!-- Grid row A -->
+    <rect x="68" y="138" width="36" height="24" rx="4" fill="#eef5fc" stroke="#b9d4f2" stroke-width="1"/>
+    <text x="86" y="154" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#132235">1.0</text>
+    <rect x="108" y="138" width="36" height="24" rx="4" fill="#dcebfb" stroke="#6aa0de" stroke-width="1.2"/>
+    <text x="126" y="154" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#143966">2.0</text>
+    <rect x="148" y="138" width="36" height="24" rx="4" fill="#dcebfb" stroke="#6aa0de" stroke-width="1.2"/>
+    <text x="166" y="154" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#143966">3.0</text>
+
+    <!-- Grid row B (with missing mask cell) -->
+    <rect x="68" y="170" width="36" height="24" rx="4" fill="#eef5fc" stroke="#b9d4f2" stroke-width="1"/>
+    <text x="86" y="186" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#132235">4.0</text>
+    <rect x="108" y="170" width="36" height="24" rx="4" fill="#f7f9fc" stroke="#9bb2ca" stroke-width="1" stroke-dasharray="3 2"/>
+    <text x="126" y="186" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#6b7f96">欠損</text>
+    <rect x="148" y="170" width="36" height="24" rx="4" fill="#dcebfb" stroke="#6aa0de" stroke-width="1.2"/>
+    <text x="166" y="186" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#143966">8.0</text>
+
+    <!-- Slice highlight bracket -->
+    <rect x="105" y="135" width="82" height="62" rx="6" fill="none" stroke="#1d4e89" stroke-width="1.4" stroke-dasharray="4 2"/>
+    <text x="146" y="211" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" fill="#1d4e89">slice 1.0..2.0</text>
+
+    <!-- Metadata pills -->
+    <line x1="36" y1="224" x2="182" y2="224" stroke="#e4eef8" stroke-width="1"/>
+    <text x="38" y="243" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#324a64">axes: [channel, time]</text>
+    <text x="38" y="260" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#324a64">valid: [T,T,T,T,F,T]</text>
+    <text x="38" y="277" font-family="Inter, 'Hiragino Sans', 'Noto Sans JP', sans-serif" font-size="9.5" fill="#526a85">欠損マスクと NaN を分離</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <path d="M 194 180 L 214 180" fill="none" stroke="#2e67aa" stroke-width="2" marker-end="url(#arrow-cobalt)"/>
+
+  <!-- Stage 2: Slice / Select / Align -->
+  <g filter="url(#card-shadow)">
+    <rect x="218" y="76" width="136" height="208" rx="13" fill="url(#cobalt-grad)"/>
+    <rect x="225" y="83" width="122" height="194" rx="9" fill="none" stroke="#8ebcf2" stroke-width="1" stroke-opacity="0.45"/>
+    <text x="286" y="109" text-anchor="middle" font-family="Inter, 'Hiragino Sans', 'Noto Sans JP', sans-serif" font-size="14.5" font-weight="700" fill="#ffffff">選択・座標整列</text>
+    <text x="286" y="126" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#c7e0fb">Slice / Select / Align</text>
+    <line x1="236" y1="138" x2="336" y2="138" stroke="#8ebcf2" stroke-opacity="0.4" stroke-width="1"/>
+
+    <rect x="235" y="150" width="102" height="26" rx="6" fill="#123663" fill-opacity="0.55"/>
+    <text x="286" y="166.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" fill="#eef6ff">sel / slice / take</text>
+
+    <rect x="235" y="186" width="102" height="26" rx="6" fill="#123663" fill-opacity="0.55"/>
+    <text x="286" y="202.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" fill="#eef6ff">align_with(Outer)</text>
+
+    <rect x="235" y="222" width="102" height="26" rx="6" fill="#123663" fill-opacity="0.55"/>
+    <text x="286" y="238.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" fill="#eef6ff">interp / convert</text>
+
+    <text x="286" y="268" text-anchor="middle" font-family="Inter, 'Hiragino Sans', 'Noto Sans JP', sans-serif" font-size="9.5" fill="#cfe4fc">軸名で一致・単位を検証</text>
+  </g>
+
+  <!-- Arrows 2 -> 3 -->
+  <path d="M 354 146 C 370 146, 368 118, 384 118" fill="none" stroke="#1d4e89" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <path d="M 354 214 C 370 214, 368 238, 384 238" fill="none" stroke="#1d4e89" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+
+  <!-- Stage 3 Top: Compare & Reduce -->
+  <g filter="url(#card-shadow)">
+    <rect x="388" y="64" width="148" height="108" rx="11" fill="#ffffff" stroke="#b9d4f2" stroke-width="1.3"/>
+    <rect x="400" y="75" width="96" height="19" rx="9.5" fill="#e4effb"/>
+    <text x="448" y="88" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="700" fill="#1d4e89">比較・集約</text>
+    <text x="400" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" fill="#143966">add_with(a, b, Outer)</text>
+    <text x="400" y="128" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#324a64">f: [100, 10, 1] Hz</text>
+    <text x="400" y="144" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#324a64">val: [欠損, 7.0, 欠損]</text>
+    <text x="400" y="160" font-family="Inter, 'Hiragino Sans', 'Noto Sans JP', sans-serif" font-size="9.2" fill="#4d647e">mean / sum / groupby</text>
+  </g>
+
+  <!-- Stage 3 Bottom: Spectrum / Analysis -->
+  <g filter="url(#card-shadow)">
+    <rect x="388" y="186" width="148" height="110" rx="11" fill="#ffffff" stroke="#b9d4f2" stroke-width="1.3"/>
+    <rect x="400" y="197" width="110" height="19" rx="9.5" fill="#e4effb"/>
+    <text x="455" y="210" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="700" fill="#1d4e89">spectrum / 微積分</text>
+
+    <!-- Mini spectrum bar chart -->
+    <line x1="404" y1="268" x2="522" y2="268" stroke="#9bb7d6" stroke-width="1.2"/>
+    <rect x="414" y="256" width="14" height="12" rx="2" fill="#8ebcf2"/>
+    <rect x="438" y="246" width="14" height="22" rx="2" fill="#3f7cc4"/>
+    <rect x="462" y="226" width="14" height="42" rx="2" fill="#1d4e89"/>
+    <rect x="486" y="252" width="14" height="16" rx="2" fill="#8ebcf2"/>
+    <text x="469" y="284" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" fill="#4d647e">frequency [Hz]</text>
+  </g>
+
+  <!-- Bottom caption -->
+  <text x="280" y="332" text-anchor="middle" font-family="Inter, 'Hiragino Sans', 'Noto Sans JP', sans-serif" font-size="11.5" fill="#365578">軸名・座標・単位・欠損マスクを保ったまま、切り出し・整列・解析まで一貫処理</text>
+</svg>

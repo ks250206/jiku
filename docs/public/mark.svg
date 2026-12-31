@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <rect x="2" y="2" width="32" height="32" rx="8" fill="#1d4e89"/>
+  <rect x="5" y="5" width="26" height="26" rx="5.5" fill="none" stroke="#8ebcf2" stroke-width="1.4" stroke-opacity="0.7"/>
+  <!-- Isometric coordinate cube planes -->
+  <polygon points="18,9.5 26.5,14.3 18,19.1 9.5,14.3" fill="#8ebcf2" fill-opacity="0.22"/>
+  <polygon points="9.5,14.3 18,19.1 18,28.2 9.5,23.4" fill="#3f7cc4" fill-opacity="0.45"/>
+  <polygon points="26.5,14.3 18,19.1 18,28.2 26.5,23.4" fill="#3f7cc4" fill-opacity="0.25"/>
+  <!-- Subtle cube outline -->
+  <path d="M18 9.5 26.5 14.3v9.1L18 28.2l-8.5-4.8v-9.1Z" fill="none" stroke="#8ebcf2" stroke-width="1.2" stroke-linejoin="round" stroke-opacity="0.65"/>
+  <!-- Three labeled coordinate axes radiating from origin -->
+  <path d="M18 19.1V9.5M18 19.1l8.5 4.3M18 19.1l-8.5 4.3" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Axis endpoints & origin node -->
+  <circle cx="18" cy="9.5" r="2" fill="#8ebcf2"/>
+  <circle cx="26.5" cy="23.4" r="2" fill="#8ebcf2"/>
+  <circle cx="9.5" cy="23.4" r="2" fill="#8ebcf2"/>
+  <circle cx="18" cy="19.1" r="2.3" fill="#ffffff"/>
+</svg>

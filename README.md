@@ -6,7 +6,7 @@ Labeled multidimensional arrays and coordinate alignment for Shiki.
 
 ## 使い方
 
-[Shiki 0.14.0](https://github.com/ks250206/shiki-lang/releases/tag/v0.14.0) の Linux Interpreter で確認しています。CLI を PATH に置き、このリポジトリで `shiki test` を実行してください。利用側のプロジェクトからは `shiki add jiku --path ../jiku` で追加できます。
+[Shiki 0.15.2](https://github.com/ks250206/shiki-lang/releases/tag/v0.15.2) の Linux Interpreter で確認しています。CLI を PATH に置き、このリポジトリで `shiki test` を実行してください。利用側のプロジェクトからは `shiki add jiku --path ../jiku` で追加できます。
 
 ```shiki
 import jiku as j
